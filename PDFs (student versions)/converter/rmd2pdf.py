@@ -100,26 +100,76 @@ def render_question(code):
     return "\n".join(out)
 
 # ---- Python execution (emulates knitr/reticulate output) ----
+os.environ["MPLBACKEND"] = "Agg"
+import warnings; warnings.filterwarnings("ignore")
 ns = {"__name__": "__main__"}
-def run_py(code, show):
-    buf = io.StringIO()
+fig_dir = os.path.splitext(os.path.abspath(out_pdf))[0] + "_figs"
+fig_count = [0]
+LAST_ERR = [None]
+
+def _save_figs(figs):
+    """Save any open matplotlib figures (and returned plotnine plots) to PNGs."""
+    try:
+        import matplotlib.pyplot as plt
+    except Exception:
+        return figs
+    for num in plt.get_fignums():
+        os.makedirs(fig_dir, exist_ok=True)
+        fig_count[0] += 1
+        p = os.path.join(fig_dir, f"fig{fig_count[0]}.png")
+        plt.figure(num).savefig(p, dpi=150, bbox_inches="tight")
+        figs.append(p)
+    plt.close("all")
+    return figs
+
+def run_py(code, show, env=None):
+    env = ns if env is None else env
+    buf, figs = io.StringIO(), []
     cwd = os.getcwd(); os.chdir(lab_dir)
+    LAST_ERR[0] = None
     try:
         tree = ast.parse(code)
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
             for node in tree.body:
                 if isinstance(node, ast.Expr):
-                    v = eval(compile(ast.Expression(node.value), "<chunk>", "eval"), ns)
-                    if v is not None and show:
-                        print(repr(v) if not hasattr(v, "to_string") else v)
+                    v = eval(compile(ast.Expression(node.value), "<chunk>", "eval"), env)
+                    if v is None or not show:
+                        continue
+                    if type(v).__name__ == "ggplot":  # plotnine
+                        os.makedirs(fig_dir, exist_ok=True)
+                        fig_count[0] += 1
+                        p = os.path.join(fig_dir, f"fig{fig_count[0]}.png")
+                        v.save(p, dpi=150, verbose=False); figs.append(p)
+                    elif type(v).__module__.startswith("matplotlib"):
+                        pass  # figure drawn below; don't print "<Axes ...>" reprs
+                    elif isinstance(v, (list, tuple)) and v and all(type(x).__module__.startswith("matplotlib") for x in v):
+                        pass
+                    else:
+                        print(v if hasattr(v, "to_string") else repr(v))
                 else:
-                    exec(compile(ast.Module([node], []), "<chunk>", "exec"), ns)
+                    exec(compile(ast.Module([node], []), "<chunk>", "exec"), env)
     except Exception as e:
+        LAST_ERR[0] = e
         if show:
             buf.write("".join(traceback.format_exception_only(type(e), e)))
     finally:
         os.chdir(cwd)
-    return buf.getvalue().rstrip("\n")
+        if show:
+            _save_figs(figs)
+        else:
+            try:
+                import matplotlib.pyplot as plt; plt.close("all")
+            except Exception:
+                pass
+    return buf.getvalue().rstrip("\n"), figs
+
+def fmt_output(o, figs):
+    s = ""
+    if o.strip():
+        s += f"\n```{{.output}}\n{o}\n```\n"
+    for p in figs:
+        s += f"\n![]({p}){{width=75%}}\n"
+    return s
 
 def opts(header):
     return header
@@ -127,13 +177,70 @@ def opts(header):
 # ---- Walk chunks ----
 chunk_re = re.compile(r"^```\{(\w+)([^}]*)\}[ \t]*\n(.*?)^```[ \t]*$", re.S | re.M)
 pieces, pos = [], 0
+unnamed = [0]
+import glob
+
+def chunk_name(hdr):
+    nm = re.match(r",?\s*([A-Za-z0-9_.\-]+)\s*(,|$)", hdr.strip()) if not hdr.strip().startswith(",") else None
+    return nm.group(1) if nm and "=" not in nm.group(1) else ""
+
+# Pre-pass: named python chunk code, their exercise.setup links, global setup chunks
+py_code, py_setup, global_setup, all_names = {}, {}, [], set()
 for cm in chunk_re.finditer(text):
+    eng, hdr, code = cm.groups()
+    nmx = chunk_name(hdr); all_names.add(nmx)
+    if eng != "python":
+        continue
+    if nmx:
+        py_code[nmx] = code
+        sm = re.search(r"exercise\.setup\s*=\s*[\"']([^\"']+)[\"']", hdr)
+        if sm: py_setup[nmx] = sm.group(1)
+    if 'context="setup"' in hdr.replace(" ", ""):
+        global_setup.append(code)
+
+def setup_chain(nmx, seen=None):
+    seen = seen or set()
+    chain = []
+    if nmx + "-setup" in py_code and nmx + "-setup" not in seen:
+        seen.add(nmx + "-setup"); chain = setup_chain(nmx + "-setup", seen) + [py_code[nmx + "-setup"]]
+    s = py_setup.get(nmx)
+    if s and s in py_code and s not in seen:
+        seen.add(s); chain = setup_chain(s, seen) + [py_code[s]] + chain
+    return chain
+
+def run_exercise(nmx, code):
+    """Run an exercise cell like learnr does: fresh env = global setup + its setup chain."""
+    env = dict(ns)  # reticulate shares one Python session, so start from document state
+    for c in global_setup + setup_chain(nmx):
+        run_py(c, False, env)
+    return run_py(code, True, env)
+
+all_chunks = list(chunk_re.finditer(text))
+
+def asks_about_output(idx):
+    """True if a quiz question asks about this cell's output (so showing it would give the answer away)."""
+    cm = all_chunks[idx]
+    prev_end = all_chunks[idx - 1].end() if idx > 0 else 0
+    before = text[prev_end:cm.start()].strip().split("\n\n")[-1]  # paragraph right before the cell
+    if re.search(r"what (will|would|do you think)|predict|guess|without running", before, re.I):
+        return True
+    for nxt in all_chunks[idx + 1:]:
+        nname = chunk_name(nxt.group(2))
+        if re.search(r"-(solution|check|code-check|hint(-\d+)?)$", nname):
+            continue
+        between = text[cm.end():nxt.start()]
+        is_q = nxt.group(1) == "r" and re.search(r"^\s*question(_numeric)?\(", nxt.group(3), re.M)
+        qhead = nxt.group(3)[:400]
+        spoiler = re.search(r"what will|what would|result of running|output|without running|predict|error|return", qhead, re.I)
+        return bool(is_q and spoiler) and len(between.strip()) < 400
+    return False
+
+for ci, cm in enumerate(all_chunks):
     pieces.append(text[pos:cm.start()])
     pos = cm.end()
     eng, hdr, code = cm.group(1), cm.group(2), cm.group(3)
     h = hdr.replace(" ", "")
-    nm = re.match(r",?\s*([A-Za-z0-9_.\-]+)\s*(,|$)", hdr.strip()) if not hdr.strip().startswith(",") else None
-    name = nm.group(1) if nm and "=" not in nm.group(1) else ""
+    name = chunk_name(hdr)
     is_ex = "exercise=TRUE" in h
     hidden = "echo=FALSE" in h or "include=FALSE" in h or 'context="setup"' in h
     noeval = "eval=FALSE" in h
@@ -143,13 +250,34 @@ for cm in chunk_re.finditer(text):
     if re.search(r"-hint(-\d+)?$", name):
         pieces.append(f"\n::: {{.hintbox}}\n**Hint**\n\n```{'python' if eng=='python' else ''}\n{code.rstrip()}\n```\n:::\n")
         continue
+    if not name:
+        unnamed[0] += 1
     if eng == "r":
         if re.search(r"^\s*question(_numeric)?\(", code, re.M) and not noeval:
             pieces.append(render_question(code))
+        else:
+            # R-generated figures can't be re-run here; reuse knitr's pre-rendered PNGs if present
+            label = name or f"unnamed-chunk-{unnamed[0]}"
+            for d in glob.glob(os.path.join(lab_dir, "*_files", "figure-html")):
+                for png in sorted(glob.glob(os.path.join(d, f"{label}-*.png"))):
+                    pieces.append(f"\n![]({png}){{width=85%}}\n")
+                break
         continue
     if eng == "python":
         if is_ex:
             c = code.strip("\n")
+            graded = any(f"{name}-{s}" in all_names for s in ("solution", "check", "code-check"))
+            # Pre-filled cells with nothing to grade are demos: show their output like a normal cell
+            if os.environ.get("RMD2PDF_DEBUG") and c.strip() and not graded and asks_about_output(ci):
+                sys.stderr.write(f"[hidden-spoiler] {name}\n")
+            if c.strip() and not graded and "..." not in c and not asks_about_output(ci):
+                o, figs = run_exercise(name, c)
+                if LAST_ERR[0] is not None and os.environ.get("RMD2PDF_DEBUG"):
+                    sys.stderr.write(f"[{name}] {LAST_ERR[0]!r}\n")
+                if o.strip() or figs:
+                    pieces.append(f"\n```python\n{c}\n```\n" + fmt_output(o, figs))
+                    continue
+                # no output (e.g. just an import): leave it as a work cell for students
             if c.strip():
                 pieces.append(f"\n::: {{.exbox}}\n**Exercise**\n\n```python\n{c}\n```\n:::\n")
             else:
@@ -161,9 +289,8 @@ for cm in chunk_re.finditer(text):
             continue
         block = f"\n```python\n{code.rstrip()}\n```\n"
         if not noeval:
-            o = run_py(code, True)
-            if o.strip():
-                block += f"\n```{{.output}}\n{o}\n```\n"
+            o, figs = run_py(code, True)
+            block += fmt_output(o, figs)
         pieces.append(block)
         continue
     # other engines (bash/sql): show code only
