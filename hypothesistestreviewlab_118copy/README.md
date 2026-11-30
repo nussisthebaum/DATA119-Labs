@@ -2,6 +2,11 @@
 ## Goals:
 
 Secret Words: 
+FAST
+OPPONENT
+BARRIER
+USE
+CHEESE
 
 ## Uses:
 

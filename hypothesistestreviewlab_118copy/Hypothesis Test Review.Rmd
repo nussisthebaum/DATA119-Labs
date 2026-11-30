@@ -472,7 +472,7 @@ This last step is super important!! We want to make sure that we can communicate
 
 ## Hypothesis Test Example
 
-In April 2020, McDonald's [transitioned to a limited menu to simplify tasks for restaurant workers and safely serve customers during the coronavirus public health crisis](https://www.washingtonpost.com/business/2020/06/19/mcdonalds-coronavirus-menu/). By transitioning to a limited menu and simplifying tasks, the company hoped that interaction times between customers and staff would be shorter, giving the virus less time to move between hosts.
+Recall the dataset we worked with in the previous lab. In April 2020, McDonald's [transitioned to a limited menu to simplify tasks for restaurant workers and safely serve customers during the coronavirus public health crisis](https://www.washingtonpost.com/business/2020/06/19/mcdonalds-coronavirus-menu/). By transitioning to a limited menu and simplifying tasks, the company hoped that interaction times between customers and staff would be shorter, giving the virus less time to move between hosts.
 
 A McDonald's franchise owner wished to take a data-driven approach to business, and came to you with a sample of data from the drive-through trips at their location. They specifically wanted to know if their average drive-through wait time (in seconds) has decreased from the average from 2019, [284 seconds](https://www.businessinsider.com/mcdonalds-drive-thru-times-speed-up-years-of-longer-waits-2019-10).
 
@@ -489,7 +489,7 @@ answer("$\\hat{p}$, the proportion of drive-through wait times that decreased in
 )
 ```
 
-### **Prepare**
+### Prepare
 
 #### Writing the Hypotheses
 
@@ -515,7 +515,7 @@ Remember, we want to demonstrate the alternative hypothesis is true, so the clai
 
 #### Summary Statistics
 
-Part of the **Check** step involves computing the summary statistics. The drive-through wait times in seconds from the sample of trips appears below--use it to answer the following questions
+Part of the **Check** step involves computing the summary statistics. The drive-through wait times in seconds from the sample of trips appears below--use it to answer the following questions.
 
 ```{python setup2, exercise = TRUE, exercise.setup="setup_py"}
 mcds = [293, 174, 100, 272, 207, 145, 148, 495, 
@@ -528,7 +528,7 @@ mcds = [293, 174, 100, 272, 207, 145, 148, 495,
         293, 139, 187, 190, 279, 225, 409, 157]
 ```
 
-What is the mean of the dataset? Hint: look up the relevant `numpy` functions for mean and standard deviation.
+What is the mean of the dataset? Hint: look up the relevant `numpy` functions for mean and standard deviation *of a sample*.
 
 ```{python mean, exercise = TRUE, exercise.setup = "setup_py"}
 
