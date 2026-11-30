@@ -20,7 +20,133 @@ library(reticulate)
 # Optional: Install necessary Python packages if not already installed
 # reticulate::py_install(c('numpy', 'pandas', 'plotnine'))
 
-custom_checker <- function(label, user_code, solution_code, envir_result, evaluate_result, last_value, stage, ...) {
+# Exercises graded on a value instead of the exact code.
+# Add an entry here to opt an exercise in, using list(var) to check a variable,
+# list(expr) to check a Python expression, or list(last_value = TRUE) to check the
+# student's last line. The result is compared against the same thing computed from
+# the exercise's -solution chunk; add value = ... to compare against a fixed number
+# instead. Add defines = "name" to require the student's code to define that name
+# itself. Any exercise not listed is graded by exact code match against its
+# -solution chunk.
+value_checks <- list(
+  mean = list(last_value = TRUE),
+  # np.std() without ddof = 1 gives the population standard deviation, which won't match
+  sd = list(last_value = TRUE),
+  n = list(last_value = TRUE),
+  se = list(var = "se_mcds", defines = "se_mcds"),
+  t_value = list(var = "t_mcds", defines = "t_mcds"),
+  # ttest_1samp() returns a (statistic, pvalue) result, so a two-sided test won't match
+  ttest = list(last_value = TRUE)
+)
+
+# Python helpers for custom_checker (done in Python so they work the same on every
+# Python version).
+# get_result runs code like learnr does (setup objects visible, new variables kept
+# separate) and returns the value being checked.
+# values_match compares a student's result to the expected one. Data frames and
+# series match if they have the same row labels and values, ignoring their names and
+# row order. Tuples and lists match if each of their elements match.
+checker_py <- '
+# (imports go inside the functions because py_run_string keeps top-level names local)
+def get_result(code, var=None, expr=None, last_value=False, defines=()):
+    import ast
+    import __main__
+    tree = ast.parse(code)
+    if last_value:
+        if not tree.body:
+            raise ValueError("no code")
+        last = tree.body[-1]
+        if isinstance(last, ast.Assign) and len(last.targets) == 1 and isinstance(last.targets[0], ast.Name):
+            # Last line is `name = expr`, so read `name`
+            var = last.targets[0].id
+        elif isinstance(last, ast.Expr):
+            # Rewrite the last line `expr` as `__check_result__ = expr` so we can read it
+            target = ast.Name(id="__check_result__", ctx=ast.Store())
+            tree.body[-1] = ast.copy_location(ast.Assign(targets=[target], value=last.value), last)
+            ast.fix_missing_locations(tree)
+            var = "__check_result__"
+        else:
+            raise ValueError("last line is not an expression")
+    user_vars = {}
+    # Plotting code ends in plt.show(), which could try to open a window when run here, so
+    # turn it off while the code runs and close the figures it made afterwards
+    import sys
+    pyplot = sys.modules.get("matplotlib.pyplot")
+    if pyplot is not None:
+        real_show = pyplot.show
+        pyplot.show = lambda *args, **kwargs: None
+    try:
+        exec(compile(tree, "<exercise>", "exec"), __main__.__dict__, user_vars)
+    finally:
+        if pyplot is not None:
+            pyplot.show = real_show
+            pyplot.close("all")
+    if expr is not None:
+        user_vars["__check_result__"] = eval(expr, __main__.__dict__, user_vars)
+        var = "__check_result__"
+    for name in list(defines) + [var]:
+        if name not in user_vars:
+            raise NameError(name + " not defined")
+    return user_vars[var]
+
+def values_match(actual, expected):
+    import numpy as np
+    import pandas as pd
+    if isinstance(expected, (tuple, list)):
+        if not isinstance(actual, (tuple, list, np.ndarray)) or len(actual) != len(expected):
+            return False
+        # (compared here directly: values_match cannot call itself, since py_run_string keeps its name local)
+        try:
+            return all(bool(np.isclose(float(a), float(e))) for a, e in zip(actual, expected))
+        except (TypeError, ValueError):
+            return False
+    if isinstance(expected, (pd.Series, pd.DataFrame)):
+        actual, expected = [
+            x.squeeze(axis=1) if isinstance(x, pd.DataFrame) and x.shape[1] == 1 else x
+            for x in (actual, expected)
+        ]
+        if type(actual) is not type(expected):
+            return False
+        actual, expected = actual.sort_index(), expected.sort_index()
+        if list(actual.index) != list(expected.index):
+            return False
+        if isinstance(expected, pd.DataFrame):
+            last_level = lambda cols: [c[-1] if isinstance(c, tuple) else c for c in cols]
+            if last_level(actual.columns) != last_level(expected.columns):
+                return False
+        try:
+            return bool(np.allclose(actual.to_numpy(dtype=float), expected.to_numpy(dtype=float), equal_nan=True))
+        except (TypeError, ValueError):
+            return False
+    try:
+        return bool(np.isclose(float(actual), float(expected)))
+    except (TypeError, ValueError):
+        return False
+'
+
+custom_checker <- function(label, user_code, solution_code, check_code, envir_result, evaluate_result, envir_prep, last_value, stage, ...) {
+  # (learnr doesn't pass the last value of Python chunks, so we run the code)
+  if (label %in% names(value_checks)) {
+    if (stage != "check") return()
+    spec <- value_checks[[label]]
+    correct <- tryCatch({
+      helpers <- reticulate::py_run_string(checker_py, local = TRUE, convert = FALSE)
+      get_result <- function(code) {
+        helpers$get_result(code, var = spec$var, expr = spec$expr,
+                           last_value = isTRUE(spec$last_value), defines = as.list(spec$defines))
+      }
+      values_match <- helpers$values_match
+      # Student's code runs first, so if it modifies shared data the solution can't fill it in for them
+      actual <- get_result(user_code)
+      expected <- if (is.null(spec$value)) get_result(solution_code) else reticulate::r_to_py(spec$value)
+      isTRUE(reticulate::py_to_r(values_match(actual, expected)))
+    }, error = function(e) FALSE)
+    if (correct) {
+      return(list(message = random_praise(), correct = TRUE))
+    }
+    return(list(message = random_encouragement(), correct = FALSE))
+  }
+  # Exact code checking (requires a <label>-solution chunk and <label>-code-check chunk)
   if (stage == "code_check") {
       if (user_code == solution_code){
           return(list(message = random_praise(), correct = TRUE))
@@ -30,7 +156,8 @@ custom_checker <- function(label, user_code, solution_code, envir_result, evalua
 }
 
 gradethis_setup()
-tutorial_options(exercise.completion = FALSE, exercise.checker = custom_checker)
+tutorial_options(exercise.completion = FALSE, exercise.checker = custom_checker,
+                 exercise.reveal_solution = FALSE)
 ```
 
 ```{r header, echo = FALSE}
@@ -50,6 +177,95 @@ tags$div(
 )
 ```
 
+```{js mcq-cooldown, echo=FALSE}
+// Cooldown on the "Try Again" button of multiple choice questions (radio buttons or
+// checkboxes; numeric questions are not affected). The wait is 10 seconds after the first
+// wrong answer to a question and 10 seconds longer after each one after that, up to 60.
+// Attempts are saved in the browser so reloading the page doesn't reset the countdown.
+(function() {
+  var FIRST_WAIT = 10, EXTRA_WAIT = 10, MAX_WAIT = 60;  // seconds
+  // The page title is part of the key so labs served from the same address (like
+  // localhost) don't share each other's attempts
+  var KEY = "mcq-cooldown:" + window.location.pathname + ":" + document.title;
+  var state = {};
+  try { state = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) {}
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
+  var justSubmitted = {};
+
+  // When a multiple choice answer is submitted, note it, so that a Try Again button
+  // showing up afterwards counts as a new wrong attempt (and one that shows up after a
+  // page reload doesn't)
+  document.addEventListener("click", function(e) {
+    var btn = e.target.closest && e.target.closest('button.btn-primary[id$="-action_button"]');
+    var question = btn && btn.closest(".tutorial-question");
+    if (question && question.querySelector('input[type="radio"], input[type="checkbox"]')) {
+      justSubmitted[question.getAttribute("data-label")] = true;
+    }
+  }, true);
+
+  function startCooldown(btn) {
+    var question = btn.closest(".tutorial-question");
+    if (!question || btn.dataset.cooldown) return;
+    var id = question.getAttribute("data-label");
+    if (justSubmitted[id]) {
+      delete justSubmitted[id];
+      var attempts = (state[id] ? state[id].attempts : 0) + 1;
+      var wait = Math.min(FIRST_WAIT + EXTRA_WAIT * (attempts - 1), MAX_WAIT);
+      state[id] = { attempts: attempts, until: Date.now() + wait * 1000 };
+      save();
+    }
+    if (!state[id]) return;  // not a multiple choice question
+    btn.dataset.cooldown = "true";
+    var label = btn.textContent;
+    (function tick() {
+      var secondsLeft = Math.ceil((state[id].until - Date.now()) / 1000);
+      if (secondsLeft > 0 && document.body.contains(btn)) {
+        btn.disabled = true;
+        btn.textContent = label + " (" + secondsLeft + "s)";
+        setTimeout(tick, 250);
+      } else {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    })();
+  }
+
+  // learnr adds a new Try Again button (yellow, btn-warning) each time an answer is wrong
+  var selector = 'button.btn-warning[id$="-action_button"]';
+  new MutationObserver(function(mutations) {
+    mutations.forEach(function(m) {
+      m.addedNodes.forEach(function(node) {
+        if (!node.querySelectorAll) return;
+        if (node.matches(selector)) startCooldown(node);
+        node.querySelectorAll(selector).forEach(startCooldown);
+      });
+    });
+  }).observe(document.documentElement, { childList: true, subtree: true });
+})();
+```
+
+```{python setup_py, context="setup", echo = FALSE, message = FALSE, warning = FALSE}
+import numpy as np 
+import scipy.stats as st 
+
+import matplotlib.pyplot as plt
+import seaborn
+import pandas as pd
+import plotnine as p9
+
+mcds = [293, 174, 100, 272, 207, 145, 148, 495, 
+        348, 325, 330, 281, 257, 178, 140, 246, 
+        381, 242, 195, 115, 288, 162, 261, 291, 
+        397,  59, 251, 313, 175, 187, 297, 189, 
+        297, 207, 251, 284, 211, 153, 271,  89,
+        320, 244, 201,  89, 163, 262, 181, 229, 
+        307, 221, 237, 217, 319, 237, 286, 256, 
+        293, 139, 187, 190, 279, 225, 409, 157]
+
+se_mcds = np.std(mcds, ddof = 1)/np.sqrt(len(mcds))
+t_mcds = (np.mean(mcds) - 284)/se_mcds
+```
+
 ## Goals
 
 The goal of this lab is to review hypothesis testing, complete with an example of a $t$-test. 
@@ -58,11 +274,11 @@ The goal of this lab is to review hypothesis testing, complete with an example o
 
 This lab will use `numpy` and `scipy.stats`. You may also want to use your favorite graphics packages (`matplotlib`, `seaborn`, or `plotnine`, which also requires `pandas`). Run this cell to load the packages. 
 
-```{python packages, exercise=TRUE, exercise.eval = FALSE, message = FALSE}
+```{python packages, exercise=TRUE, exercise.eval = FALSE, message = FALSE, exercise.setup = "setup_py"}
 import numpy as np 
 import scipy.stats as st 
 
-import matplotlib as plt
+import matplotlib.pyplot as plt
 import seaborn
 import pandas as pd
 import plotnine as p9
@@ -348,7 +564,7 @@ Remember, we want to demonstrate the alternative hypothesis is true, so the clai
 
 Part of the **Check** step involves computing the summary statistics. The drive-through wait times in seconds from the sample of trips appears below--use it to answer the following questions
 
-```{python setup2, exercise = TRUE, exercise.setup="packages"}
+```{python setup2, exercise = TRUE, exercise.setup="setup_py"}
 mcds = [293, 174, 100, 272, 207, 145, 148, 495, 
         348, 325, 330, 281, 257, 178, 140, 246, 
         381, 242, 195, 115, 288, 162, 261, 291, 
@@ -361,7 +577,7 @@ mcds = [293, 174, 100, 272, 207, 145, 148, 495,
 
 What is the mean of the dataset? Hint: look up the relevant `numpy` functions for mean and standard deviation.
 
-```{python mean, exercise = TRUE, exercise.setup = "setup2"}
+```{python mean, exercise = TRUE, exercise.setup = "setup_py"}
 
 ```
 
@@ -369,27 +585,31 @@ What is the mean of the dataset? Hint: look up the relevant `numpy` functions fo
 np.mean(mcds)
 ```
 
-```{r mean-code-check, message = FALSE, warning = FALSE}
-grade_this_code()
+```{r mean-check, message = FALSE, warning = FALSE}
+# Graded by custom_checker via value_checks (this chunk enables the Submit button)
 ```
 
 What is the sample standard deviation of the dataset?
 
-```{python sd, exercise = TRUE, exercise.setup = "setup2"}
+```{python sd, exercise = TRUE, exercise.setup = "setup_py"}
 
+```
+
+```{r sd-hint-1}
+## Don't forget to add an argument so that the function uses the right formula.
 ```
 
 ```{python sd-solution, message = FALSE, warning = FALSE, echo = FALSE}
-np.std(mcds)
+np.std(mcds, ddof = 1)
 ```
 
-```{r sd-code-check, message = FALSE, warning = FALSE}
-grade_this_code()
+```{r sd-check, message = FALSE, warning = FALSE}
+# Graded by custom_checker via value_checks (this chunk enables the Submit button)
 ```
 
 Finally, what is the sample size?
 
-```{python n, exercise = TRUE, exercise.setup = "setup2"}
+```{python n, exercise = TRUE, exercise.setup = "setup_py"}
 
 ```
 
@@ -397,8 +617,8 @@ Finally, what is the sample size?
 len(mcds)
 ```
 
-```{r n-code-check, message = FALSE, warning = FALSE}
-grade_this_code()
+```{r n-check, message = FALSE, warning = FALSE}
+# Graded by custom_checker via value_checks (this chunk enables the Submit button)
 ```
 
 ### Check
@@ -409,7 +629,7 @@ The next step is to check. For a "traditional" piece of inference like a $t$-tes
 
 Create a histogram using the sample. 
 
-```{python histogram, exercise = TRUE, exercise.setup = "setup2"}
+```{python histogram, exercise = TRUE, exercise.setup = "setup_py"}
 
 ```
 
@@ -439,16 +659,16 @@ $$\frac{s}{\sqrt{n}}$$
 
 Implement this formula in the cell below, and save the standard error as `se_mcds`.
 
-```{python se, exercise = TRUE, exercise.setup = "setup2"}
+```{python se, exercise = TRUE, exercise.setup = "setup_py"}
 
 ```
 
 ```{python se-solution, message = FALSE, warning = FALSE, echo = FALSE}
-se_mcds = np.std(mcds)/np.sqrt(len(mcds))
+se_mcds = np.std(mcds, ddof = 1)/np.sqrt(len(mcds))
 ```
 
-```{r se-code-check, message = FALSE, warning = FALSE}
-grade_this_code()
+```{r se-check, message = FALSE, warning = FALSE}
+# Graded by custom_checker via value_checks (this chunk enables the Submit button)
 ```
 
 Now, calculate the $t$-statistic. Remember, the formula for the $t$-statistic is 
@@ -460,7 +680,7 @@ question(
   "What is the appropriate null value, $\\mu_0$?",
   answer("236.76", message = "This is the sample mean, not the null value."), 
   answer("284", correct = TRUE), 
-  answer("10.21", message = "This is the standard error, not the null value."), 
+  answer("10.29", message = "This is the standard error, not the null value."), 
   answer("64", message = "This is the sample size, not the null value."), 
   random_answer_order = TRUE,
   allow_retry = TRUE, 
@@ -472,11 +692,7 @@ Remember, the null value is the value we would like to compare against! And in t
 
 Use the null value, `se_mcds`, and the equation for $t$ in the cell below. Save it as `t_mcds`.
 
-```{python setup_se, exercise = FALSE, echo = FALSE, exercise.setup = "setup2"}
-se_mcds = np.std(mcds)/np.sqrt(len(mcds))
-```
-
-```{python t_value, exercise = TRUE, exercise.setup = "setup_se"}
+```{python t_value, exercise = TRUE, exercise.setup = "setup_py"}
 
 ```
 
@@ -484,8 +700,8 @@ se_mcds = np.std(mcds)/np.sqrt(len(mcds))
 t_mcds = (np.mean(mcds) - 284)/se_mcds
 ```
 
-```{r t_value-code-check, message = FALSE, warning = FALSE}
-grade_this_code()
+```{r t_value-check, message = FALSE, warning = FALSE}
+# Graded by custom_checker via value_checks (this chunk enables the Submit button)
 ```
 
 Remember that the $t$-distribution is similar to the normal. Would a value such as `t_mcds` seem large or small in the normal distribution? How do you know?
@@ -494,19 +710,15 @@ Now, we can use Python to find the p-value. One last time, remember that the p-v
 
 ```{r, echo = FALSE, fig.width=6}
 ggplot(NULL, aes(c(-5,5))) +
-  geom_area(stat = "function", fun = dt, args = list(df = 63), fill = "lightgray", xlim = c(-4.62557, 3)) + 
-  geom_area(stat = "function", fun = dt, args = list(df = 63), fill = "#800000", xlim = c(-3, -4.62557)) +
+  geom_area(stat = "function", fun = dt, args = list(df = 63), fill = "lightgray", xlim = c(-4.58929, 3)) + 
+  geom_area(stat = "function", fun = dt, args = list(df = 63), fill = "#800000", xlim = c(-3, -4.58929)) +
   xlab(label = unname(TeX("$t$"))) + 
   ylab(label = unname(TeX("$P(t)$")))
 ```
 
 The p-value is highlighted on the graph below, and feels very small! The last step is to calculate the p-value, which can be done using the cell below (you don't need to know the specifics).
 
-```{python setup_t, exercise = FALSE, echo = FALSE, exercise.setup = "setup_se"}
-t_mcds = (np.mean(mcds) - 284)/se_mcds
-```
-
-```{python p_value, exercise = TRUE, exercise.setup = "setup_t"}
+```{python p_value, exercise = TRUE, exercise.setup = "setup_py"}
 st.t.cdf(t_mcds, df = 63)
 ```
 
@@ -560,7 +772,7 @@ question(
 
 Now, plug in the right values for all of the arguments. Do you reach the same conclusion as you found by hand?
 
-```{python ttest, exercise = TRUE, exercise.setup = "setup2"}
+```{python ttest, exercise = TRUE, exercise.setup = "setup_py"}
 st.ttest_1samp( )
 ```
 
@@ -568,8 +780,8 @@ st.ttest_1samp( )
 st.ttest_1samp(mcds, 284, alternative = 'less')
 ```
 
-```{r ttest-code-check, message = FALSE, warning = FALSE}
-grade_this_code()
+```{r ttest-check, message = FALSE, warning = FALSE}
+# Graded by custom_checker via value_checks (this chunk enables the Submit button)
 ```
 
 There are lots of different hypothesis tests ([see some examples on Wikipedia](https://en.wikipedia.org/wiki/Category:Statistical_tests)). The details of each test, including what parameter is being tested, how we format the null and alternative hypotheses, the assumptions of each test, and the formulas for the test statistic and p-value may be different, but the overall framework is the same. You can always look up the details, but it is very helpful to be familiar with the general process. If you have any questions, we are happy to discuss!
